@@ -8,6 +8,9 @@ from PIL import Image, ImageDraw
 ROOT = Path(__file__).resolve().parent
 MODEL_PATH = ROOT / "models" / "smokefree_model.keras"
 IMG_SIZE = (224, 224)
+OOD_REFERENCE_PATH = ROOT / "models" / "ood_reference.npz"
+MIN_CONFIDENCE = 0.60
+MIN_SIMILARITY = 0.60
 
 st.set_page_config(page_title="SmokeFree", page_icon="🚭", layout="wide")
 
@@ -595,6 +598,13 @@ def render_chrome(report_text: str) -> None:
   </div>
 
   <div class="drawer-section">
+    <div class="drawer-heading">Safeguards</div>
+    <div class="drawer-body">A label is shown only when confidence is at least
+    <code>0.60</code> and similarity to the nearest training image is at least <code>0.60</code>.
+    Otherwise the app withholds the decision and reports why.</div>
+  </div>
+
+  <div class="drawer-section">
     <div class="drawer-heading">Scope</div>
     <div class="drawer-body">Whole-image binary classification only; does not localize objects,
     identify individuals, or process video streams.</div>
@@ -633,17 +643,80 @@ def predict(model, image: Image.Image):
     return label, probabilities[label], probabilities
 
 
-def annotate(image: Image.Image, label: str, confidence: float) -> Image.Image:
-    """Return copy with high-contrast prediction banner."""
+@st.cache_resource
+def get_ood_reference():
+    """Normalized GAP embeddings of the training images, used as a domain reference."""
+    if not OOD_REFERENCE_PATH.exists():
+        return None
+    with np.load(OOD_REFERENCE_PATH, allow_pickle=False) as data:
+        return data["embeddings"].astype(np.float32)
+
+
+@st.cache_resource
+def get_feature_extractor():
+    from keras import Model
+    from keras.layers import GlobalAveragePooling2D
+
+    model = get_model()
+    if model is None:
+        return None
+    gap_layer = next(
+        layer for layer in model.layers if isinstance(layer, GlobalAveragePooling2D)
+    )
+    return Model(model.input, gap_layer.output)
+
+
+def assess_image(model, image: Image.Image) -> dict:
+    """Predict and withhold the label when the input is uncertain or off-domain."""
+    result = predict(model, image)
+    label, confidence, probabilities = result
+    reference = get_ood_reference()
+    similarity = None
+
+    if reference is not None:
+        extractor = get_feature_extractor()
+        if extractor is not None:
+            vector = extractor.predict(preprocess_image(image), verbose=0)[0]
+            norm = np.linalg.norm(vector)
+            if norm > 0:
+                vector = vector / norm
+                similarity = float((reference @ vector).max())
+
+    reasons = []
+    if similarity is not None and similarity < MIN_SIMILARITY:
+        reasons.append("OUT_OF_DISTRIBUTION")
+    if confidence < MIN_CONFIDENCE:
+        reasons.append("LOW_CONFIDENCE")
+
+    return {
+        "label": label,
+        "confidence": confidence,
+        "probabilities": probabilities,
+        "similarity": similarity,
+        "reasons": reasons,
+        "accepted": not reasons,
+    }
+
+
+def annotate(
+    image: Image.Image,
+    label: str,
+    confidence: float,
+    accepted: bool = True,
+    reason: str = "",
+) -> Image.Image:
+    """Return copy with a prediction banner, or a neutral abstention banner."""
     output = image.convert("RGB").copy()
     draw = ImageDraw.Draw(output)
     width, height = output.size
     bar_height = max(28, int(height * 0.09))
-    is_smoking = label == "Smoking"
-    color = (229, 106, 0) if is_smoking else (30, 53, 107)
 
-    draw.rectangle([(0, height - bar_height), (width, height)], fill=color)
-    text = f"{label.upper()}  {confidence * 100:.1f}%"
+    if accepted:
+        color = (229, 106, 0) if label == "Smoking" else (30, 53, 107)
+        text = f"{label.upper()}  {confidence * 100:.1f}%"
+    else:
+        color = (74, 91, 130)
+        text = reason or "NO DECISION"
     box = draw.textbbox((0, 0), text)
     text_width = box[2] - box[0]
     text_height = box[3] - box[1]
@@ -653,24 +726,67 @@ def annotate(image: Image.Image, label: str, confidence: float) -> Image.Image:
     return output
 
 
-def render_horizontal_card(label: str, confidence: float, probabilities: dict[str, float]) -> None:
-    """Render full-width horizontal navy/white split card below the two main images."""
-    secondary_label = "NotSmoking" if label == "Smoking" else "Smoking"
-    secondary_pct = probabilities[secondary_label] * 100
-    primary_pct = confidence * 100
+def render_horizontal_card(assessment: dict) -> None:
+    """Render the split card, including a withheld-decision state."""
+    accepted = assessment["accepted"]
+    confidence = assessment["confidence"]
+    probabilities = assessment["probabilities"]
+    similarity = assessment["similarity"]
+    label = assessment["label"]
 
-    # Keep proportional width balanced so both sides stay legible
-    primary_flex = max(54, min(72, round(primary_pct)))
-    secondary_flex = 100 - primary_flex
+    if accepted:
+        other_label = "NotSmoking" if label == "Smoking" else "Smoking"
+        other_pct = probabilities[other_label] * 100
+        primary_pct = confidence * 100
+        primary_flex = max(54, min(72, round(primary_pct)))
+        secondary_flex = 100 - primary_flex
+        primary_num = f"{primary_pct:.1f}%"
+        primary_text = "SMOKING<br>SCORE" if label == "Smoking" else "NO SMOKING<br>SCORE"
+        verdict = (
+            "Smoking activity was detected in this photo."
+            if label == "Smoking"
+            else "No smoking activity was detected in this photo."
+        )
+        state_cls = "is-smoking" if label == "Smoking" else "is-clear"
+        primary_meta = "RESULT"
+        secondary_meta = "OTHER OUTCOME"
+        secondary_num = f"{other_pct:.1f}%"
+        secondary_text = (
+            "NO SMOKING<br>CHANCE" if label == "Smoking" else "SMOKING<br>CHANCE"
+        )
+        subnote = "Chance of the opposite result for this photo."
+    else:
+        primary_flex, secondary_flex = 62, 38
+        primary_num = "—"
+        primary_text = "NO DECISION<br>ISSUED"
+        reason_code = (
+            "OUT_OF_DISTRIBUTION"
+            if "OUT_OF_DISTRIBUTION" in assessment["reasons"]
+            else "LOW_CONFIDENCE"
+        )
+        if reason_code == "OUT_OF_DISTRIBUTION":
+            verdict = (
+                "This photo is too far from the dataset context, so no label was assigned."
+            )
+        else:
+            verdict = (
+                "The model output is too close to a coin flip, so no label was assigned."
+            )
+        state_cls = "is-clear"
+        primary_meta = "RESULT WITHHELD"
+        secondary_meta = "DIAGNOSTICS"
+        secondary_num = f"{confidence * 100:.1f}%"
+        secondary_text = "RAW MODEL<br>CONFIDENCE"
+        sim_text = (
+            "unavailable"
+            if similarity is None
+            else f"{similarity:.2f} (minimum {MIN_SIMILARITY:.2f})"
+        )
+        subnote = (
+            f"Reason: {reason_code}. Nearest-training similarity: {sim_text}. "
+            "Raw scores are shown for transparency only."
+        )
 
-    primary_text = "SMOKING<br>SCORE" if label == "Smoking" else "NO SMOKING<br>SCORE"
-    secondary_text = "NO SMOKING<br>CHANCE" if label == "Smoking" else "SMOKING<br>CHANCE"
-    verdict = (
-        "Smoking activity was detected in this photo."
-        if label == "Smoking"
-        else "No smoking activity was detected in this photo."
-    )
-    state_cls = "is-smoking" if label == "Smoking" else "is-clear"
     ticks_left = render_hticks(count=9, major_index=8)
     ticks_right = render_hticks(count=5, major_index=0)
 
@@ -679,10 +795,10 @@ def render_horizontal_card(label: str, confidence: float, probabilities: dict[st
 <div class="hsplit-card">
   <div class="hsplit-primary {state_cls}" style="flex:{primary_flex} 1 0%;">
     <div class="hsplit-top-row">
-      <span class="hsplit-meta">RESULT</span>
+      <span class="hsplit-meta">{primary_meta}</span>
     </div>
     <div class="hsplit-metric">
-      <div class="hsplit-num">{primary_pct:.1f}%</div>
+      <div class="hsplit-num">{primary_num}</div>
       <div class="hsplit-label">{primary_text}</div>
     </div>
     <div class="hsplit-verdict">{verdict}</div>
@@ -690,13 +806,13 @@ def render_horizontal_card(label: str, confidence: float, probabilities: dict[st
   </div>
   <div class="hsplit-secondary" style="flex:{secondary_flex} 1 0%;">
     <div class="hsplit-top-row">
-      <span class="hsplit-meta">OTHER OUTCOME</span>
+      <span class="hsplit-meta">{secondary_meta}</span>
     </div>
     <div class="hsplit-metric">
-      <div class="hsplit-num">{secondary_pct:.1f}%</div>
+      <div class="hsplit-num">{secondary_num}</div>
       <div class="hsplit-label">{secondary_text}</div>
     </div>
-    <div class="hsplit-subnote">Chance of the opposite result for this photo.</div>
+    <div class="hsplit-subnote">{subnote}</div>
     {ticks_right}
   </div>
 </div>
@@ -787,8 +903,21 @@ else:
         )
         st.stop()
 
-    label, confidence, probabilities = predict(model, image)
-    result_image = annotate(image, label, confidence)
+    assessment = assess_image(model, image)
+    banner = (
+        "NO DECISION — OUT_OF_DISTRIBUTION"
+        if "OUT_OF_DISTRIBUTION" in assessment["reasons"]
+        else "NO DECISION — LOW_CONFIDENCE"
+        if "LOW_CONFIDENCE" in assessment["reasons"]
+        else ""
+    )
+    result_image = annotate(
+        image,
+        assessment["label"],
+        assessment["confidence"],
+        accepted=assessment["accepted"],
+        reason=banner,
+    )
     loading_slot.empty()
 
     orig_col, pred_col = st.columns(2, gap="large")
@@ -799,7 +928,7 @@ else:
         st.markdown('<div class="img-label">Result</div>', unsafe_allow_html=True)
         st.image(result_image, use_column_width=True)
 
-    render_horizontal_card(label, confidence, probabilities)
+    render_horizontal_card(assessment)
 
     if st.button("Upload another image"):
         st.session_state.upload_key += 1

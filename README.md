@@ -10,6 +10,7 @@ antarmuka web ada di **`app.py`** (Streamlit satu halaman).
 app.py                      aplikasi Streamlit, self-contained (tanpa modul src/)
 notebooks/smokefree.ipynb   SEMUA proses: inspeksi → training → evaluasi → demo
 models/smokefree_model.keras
+models/ood_reference.npz    embedding Training untuk penolakan gambar di luar distribusi
 results/                    grafik accuracy/loss, confusion matrix, classification report
 dataset/                    data mentah (TIDAK di-commit, .gitignore)
 requirements.txt
@@ -56,12 +57,26 @@ jupyter notebook notebooks/smokefree.ipynb
 streamlit run app.py
 ```
 
-Buka `http://localhost:8501`, pilih **Deteksi** di sidebar, unggah JPG/PNG.
-Halaman akan menampilkan gambar asli dan hasil berdampingan, beserta label,
-confidence, dan probabilitas kedua kelas.
+Buka `http://localhost:8501`, unggah JPG/PNG. Halaman akan menampilkan gambar
+asli dan hasil berdampingan, beserta label, confidence, dan probabilitas kedua
+kelas. Tombol **i** di kanan atas membuka panel arsitektur, metrik, dan safeguard.
 
 > Web tidak pernah melakukan training saat runtime. Jika model belum ada,
 > aplikasi menampilkan pesan untuk menjalankan notebook terlebih dahulu.
+
+## Penolakan keputusan (abstention)
+
+Model biner wajib memilih Smoking atau NotSmoking, sehingga gambar di luar
+konteks dataset (misalnya foto pesawat) tetap mendapat salah satu label. Tanpa
+melatih ulang model, aplikasi menahan label jika:
+
+- confidence maksimum < `0.60`, atau
+- kemiripan embedding ke gambar Training terdekat < `0.60`.
+
+Pada kondisi tersebut UI menampilkan **NO DECISION ISSUED** beserta alasannya
+(`LOW_CONFIDENCE` / `OUT_OF_DISTRIBUTION`) dan skor mentah sebagai catatan, bukan
+sebagai keputusan. Arsitektur dan metrik evaluasi tidak berubah; `ood_reference.npz`
+hanya dipakai saat inference.
 
 ## Batasan
 

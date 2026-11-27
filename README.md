@@ -63,16 +63,6 @@ confidence, dan probabilitas kedua kelas.
 > Web tidak pernah melakukan training saat runtime. Jika model belum ada,
 > aplikasi menampilkan pesan untuk menjalankan notebook terlebih dahulu.
 
-## Deploy ke Streamlit Community Cloud
-
-1. Buat repo GitHub dengan nama **`smokefree`** agar URL berakhir `/smokefree`.
-2. Commit `app.py`, `notebooks/`, `models/`, `results/`, `requirements.txt`,
-   `runtime.txt`, dan `README.md`. **Jangan commit `dataset/` atau `.venv/`.**
-3. https://share.streamlit.io → **New app** → pilih repo → branch `main` →
-   main file `app.py` → Deploy.
-
-`requirements.txt` sengaja tidak memasukkan Jupyter karena tidak dipakai saat deploy.
-
 ## Batasan
 
 Model melakukan klasifikasi **seluruh gambar** menjadi Smoking / NotSmoking.
